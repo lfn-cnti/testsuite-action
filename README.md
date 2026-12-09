@@ -89,11 +89,13 @@ Existing cluster (self-hosted runner with `$KUBECONFIG` set):
 | `upload_results` | `true` | Upload `cnti/results/` and `cnti/evidence/` as an artifact: every run's full evidence is downloadable from the run page, whether or not a badge or an evidence repository is set; and `cnti/evidence/` alone as a second artifact (`evidence_artifact_name`) |
 | `artifact_name` | `cnti-testsuite-results` | Artifact name |
 | `evidence_artifact_name` | `cnti-evidence` while `artifact_name` is `cnti-testsuite-results`, otherwise `<artifact_name>-evidence` | Name of a second artifact with the evidence bundle alone, without the logs and diagnostics, from a run that reached a verdict once its statement is complete (otherwise the evidence stays in the results artifact only); must differ from `artifact_name` |
-| `badge_branch` | | Publish `cnti-badge.svg`/`.json` to this orphan branch with `GITHUB_TOKEN` (needs `permissions: contents: write`); default branch only |
+| `badge_branch` | | Publish `cnti-badge.svg`/`.json` to this orphan branch with `GITHUB_TOKEN` (needs `permissions: contents: write`); default branch only (and tags, with `publish_tags`) |
 | `badge_name` | | With `badge_branch`: publish to `<badge_name>/` on the branch and keep the rest of it, so several CNFs of one repository share one badge branch (see [Several CNFs in one repository](#several-cnfs-in-one-repository)) |
 | `gist_badge_id` | | Optional gist ID for a results badge on another repository |
 | `gist_badge_secret` | | Token with `gist` scope |
 | `gist_badge_filename` | `cnti_badge.json` | Badge file name in the gist |
+| `publish_tags` | `false` | Also publish from runs of a tag, as from the default branch: the badge, the signatures (`attest`, `evidence_oci_ref`) and the bundle (`evidence_repository`); see [Release tags and passing runs only](#release-tags-and-passing-runs-only) |
+| `publish_only_on_success` | `false` | Publish only when the run met its objective (exit code `0`); a run that did not keeps its artifacts but publishes and signs nothing |
 
 One of `cnf_config` or `helm_chart_dir` is required.
 
@@ -140,7 +142,43 @@ permissions:
 ```
 
 The badge shows the CNTi logo, the test set and the result, e.g. `CNTi essential 16/19` (tests passed / maximum for the task that ran; the `cert` task's set is named `essential`, any other task by its name), green when the run met its objective. It is written by the suite itself (`cnti-testsuite evidence`, v2.3.0 or newer), so every CI system gets the same badge. Pull requests never
-touch the badge; only runs on the default branch publish it.
+touch the badge; only runs on the default branch publish it (and runs of a tag, with `publish_tags`).
+
+### Release tags and passing runs only
+
+What a run publishes (the badge, the signatures and the bundle) is decided once per run, from
+its ref and its verdict:
+
+- **The ref:** the default branch publishes. A tag publishes only with `publish_tags: "true"`;
+  a tag run has no branch, so it would otherwise publish nothing. A pull request never publishes.
+- **The verdict:** a run that met its objective (exit code `0`) publishes, and so, by default, does
+  one that did not (`1`), so the badge shows a failing result too. With
+  `publish_only_on_success: "true"` only `0` publishes. An errored or aborted run never publishes.
+
+A run that publishes nothing still uploads its artifacts, and its log says why it did not publish.
+
+```yaml
+on:
+  push:
+    tags: ["v*"]          # the release tags that publish
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+# ...
+- uses: lfn-cnti/testsuite-action@v1
+  with:
+    helm_chart_dir: charts/my-cnf
+    badge_branch: badges
+    attest: "true"
+    publish_tags: "true"
+    publish_only_on_success: "true"
+```
+
+Signatures from a tag run carry the tag in the workflow identity
+(`…/.github/workflows/<file>@refs/tags/<tag>`), which is what a reader verifies against. The badge
+and the bundle's `latest/` copy follow the last run that published, whether it ran on the
+default branch or a tag, not the highest release.
 
 ### Several CNFs in one repository
 
@@ -174,7 +212,7 @@ whole branch.
 Some projects don't let workflows write to their repository. The gist variant keeps the
 workflow at `permissions: contents: read`: the action writes the badge to a public gist
 instead, and the README shows it through shields.io: the CNTi symbol in colour on a white
-panel, the task and the result. Like the branch badge, only completed runs of the default branch update it.
+panel, the task and the result. Like the branch badge, only runs that publish update it (the default branch, or a tag with `publish_tags`).
 
 1. Create a public gist with one file, e.g. `cnti_badge.json` containing `{}`, and note its ID.
 2. Create a token that can write gists, e.g. a fine-grained personal access token with only
@@ -201,7 +239,7 @@ permissions:
 
 A private repository cannot serve its badge from a branch, and a badge alone is not evidence a
 reader can act on. With `evidence_repository` the action pushes the whole bundle to a public
-repository you own, from runs of the default branch, with history:
+repository you own, from runs that publish (the default branch, or a tag with `publish_tags`), with history:
 
 - `cnti-badge.svg` and `cnti-badge.json`: the badge;
 - the results file and its JUnit report;
@@ -245,10 +283,11 @@ public page:
 With `attest: "true"` the action attests the results file with
 [GitHub artifact attestations](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations):
 the statement's Test Result predicate, signed with the workflow's identity and stored by GitHub.
-As with the badge and the published bundle, only a run of the default branch that reached a
-verdict (exit code 0 or 1) is attested, here and in a registry (`evidence_oci_ref`): an errored or
-aborted run is not signed, and where it would have been (the default branch, with the evidence
-written) a notice says why. Verifying fetches the attestation from the
+As with the badge and the published bundle, only a run that publishes (see
+[Release tags and passing runs only](#release-tags-and-passing-runs-only)) is attested, here and in a
+registry (`evidence_oci_ref`): an errored or aborted run is not signed, nor, with
+`publish_only_on_success`, one that did not meet its objective, and where it would have been (a
+ref that publishes, with the evidence written) a notice says why. Verifying fetches the attestation from the
 repository that ran the job, so a reader needs read access to it: for a public repository that is
 anyone; for a private one, the published bundle alone does not carry the attestation (attach the
 evidence to a public chart in a registry with `evidence_oci_ref` for that):
@@ -263,7 +302,7 @@ type is needed: without it `gh` looks for a SLSA build provenance, which this is
 `--format json` to see the signed statement and the workflow that produced it.)
 
 The job needs `permissions: id-token: write` and `attestations: write`; the attestation is
-made from runs of the default branch only, and the statement in the bundle then says
+made only from runs that publish, and the statement in the bundle then says
 `provenance.method: github-attestation`. If the attestation fails, the bundle is published
 unsigned (`provenance.method: none`) and the job goes on. The suite's USAGE describes the
 other signing methods (Sigstore keyless, a project key) for CI systems that are not GitHub.

@@ -4,13 +4,14 @@
 # private repository can show its badge and the evidence behind it, and a public
 # one keeps a history of its runs in one place. Commits on top of the target
 # branch's history (no force push), retries once on a non-fast-forward push, and
-# never fails the job: a push failure is a warning. Only runs on the default
-# branch, like the badge, so a pull request never publishes evidence.
+# never fails the job: a push failure is a warning. Only from runs the publish
+# step allows, like the badge, so a pull request never publishes evidence.
 #
 # Inputs (environment): EVIDENCE_DIR (the bundle), EVIDENCE_REPOSITORY (owner/repo),
 # EVIDENCE_TOKEN, EVIDENCE_BRANCH, EVIDENCE_PATH (directory in the repository; its
 # parent gets a latest/ copy of the badge), CNF_NAME, RUN_DATE, RUN_EXIT_CODE,
-# GITHUB_REPOSITORY, GITHUB_REF_NAME, GITHUB_SERVER_URL. The statement is published
+# PUBLISH and PUBLISH_REASON (the publish step's decision), GITHUB_REPOSITORY,
+# GITHUB_REF_NAME, GITHUB_SERVER_URL. The statement is published
 # as it is: it was completed, and possibly signed, before this runs.
 set -uo pipefail
 
@@ -24,9 +25,10 @@ if [[ ! -d "${EVIDENCE_DIR:-}" || ! -f "$EVIDENCE_DIR/cnti-badge.svg" ]]; then
   exit 0
 fi
 
-# The action's branch step decides (scripts/default_branch.sh).
-if [[ "${ON_DEFAULT_BRANCH:-}" != "true" ]]; then
-  echo "Evidence not published: ${GITHUB_REF_NAME:-?} is not the default branch (${DEFAULT_BRANCH:-unknown})"
+# The action's publish step decides (scripts/publish_decision.sh): the ref
+# (the default branch, or a tag with publish_tags) and the verdict.
+if [[ "${PUBLISH:-}" != "true" ]]; then
+  echo "Evidence not published: ${PUBLISH_REASON:-this run does not publish}"
   exit 0
 fi
 

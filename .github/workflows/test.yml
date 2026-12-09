@@ -205,12 +205,54 @@ jobs:
           grep -qx 'on_default=false' out.txt; grep -q '::warning::The default branch is unknown' log.txt
           db EVENT=workflow_dispatch GITHUB_REF=refs/heads/trunk GITHUB_REF_NAME=trunk GITHUB_REPOSITORY=org/compact GITHUB_API_URL=http://127.0.0.1:9
           grep -qx 'on_default=false' out.txt; grep -q '::warning::The default branch is unknown' log.txt
+          # A tag publishes only with publish_tags, never a pull request; the
+          # default branch publishes either way.
+          db EVENT=push PAYLOAD_DEFAULT_BRANCH=main GITHUB_REF=refs/tags/v1.2.3 GITHUB_REF_NAME=v1.2.3
+          grep -qx 'on_default=false' out.txt; grep -qx 'publish_ref=false' out.txt
+          db EVENT=push PAYLOAD_DEFAULT_BRANCH=main GITHUB_REF=refs/tags/v1.2.3 GITHUB_REF_NAME=v1.2.3 PUBLISH_TAGS=true
+          grep -qx 'on_default=false' out.txt; grep -qx 'publish_ref=true' out.txt; grep -q 'a tag (publish_tags: true)' log.txt
+          db EVENT=push PAYLOAD_DEFAULT_BRANCH=main GITHUB_REF=refs/heads/main GITHUB_REF_NAME=main PUBLISH_TAGS=true
+          grep -qx 'publish_ref=true' out.txt
+          db EVENT=push PAYLOAD_DEFAULT_BRANCH=main GITHUB_REF=refs/heads/feature GITHUB_REF_NAME=feature PUBLISH_TAGS=true
+          grep -qx 'publish_ref=false' out.txt
+          db EVENT=pull_request_target PAYLOAD_DEFAULT_BRANCH=main GITHUB_REF=refs/tags/v1.2.3 GITHUB_REF_NAME=v1.2.3 PUBLISH_TAGS=true
+          grep -qx 'publish_ref=false' out.txt
+          # A tag with publish_tags publishes even when the default branch is unknown.
+          db EVENT=push GITHUB_REF=refs/tags/v1.2.3 GITHUB_REF_NAME=v1.2.3 PUBLISH_TAGS=true GITHUB_API_URL=http://127.0.0.1:9 GITHUB_REPOSITORY=org/x
+          grep -qx 'publish_ref=true' out.txt
+          if grep -q '::warning::' log.txt; then echo "::error::no warning expected for a publishing tag"; exit 1; fi
           # Nothing asks gh: a self-hosted runner may have none.
           if grep -n 'gh api' scripts/*.sh; then echo "::error::a script still calls gh api"; exit 1; fi
-          # The publishers follow the step.
+      - name: Check the publish decision
+        run: |
+          set -euo pipefail
+          pd() { : > out.txt; env GITHUB_OUTPUT=out.txt "$@" bash scripts/publish_decision.sh | tee log.txt; cat out.txt; }
+          # The ref decides first.
+          pd PUBLISH_REF=false DEFAULT_BRANCH=trunk GITHUB_REF=refs/heads/main GITHUB_REF_NAME=main RUN_EXIT_CODE=0
+          grep -qx 'publish=false' out.txt; grep -qx 'reason=main is not the default branch (trunk)' out.txt
+          pd PUBLISH_REF=false DEFAULT_BRANCH=main GITHUB_REF=refs/tags/v1.2.3 GITHUB_REF_NAME=v1.2.3 RUN_EXIT_CODE=0
+          grep -qx 'publish=false' out.txt; grep -q 'v1.2.3 is a tag, and publish_tags is not true' out.txt
+          # Then the verdict: 0 always, 1 unless publish_only_on_success, nothing else ever.
+          for only in false true; do
+            for rc in 0 1 2 64 ''; do
+              pd PUBLISH_REF=true GITHUB_REF=refs/tags/v1.2.3 GITHUB_REF_NAME=v1.2.3 RUN_EXIT_CODE="$rc" PUBLISH_ONLY_ON_SUCCESS="$only"
+              want=false
+              if [[ "$rc" == 0 || ( "$rc" == 1 && "$only" == false ) ]]; then want=true; fi
+              grep -qx "publish=$want" out.txt || { echo "::error::rc '$rc', publish_only_on_success $only: expected publish=$want"; exit 1; }
+            done
+          done
+          pd PUBLISH_REF=true GITHUB_REF=refs/heads/main GITHUB_REF_NAME=main RUN_EXIT_CODE=1 PUBLISH_ONLY_ON_SUCCESS=true
+          grep -q 'reason=the run did not meet its objective (exit code 1), and publish_only_on_success is true' out.txt
+          pd PUBLISH_REF=true GITHUB_REF=refs/heads/main GITHUB_REF_NAME=main RUN_EXIT_CODE=2
+          grep -q "reason=the run did not complete with a verdict (exit code '2')" out.txt
+          # The publishers follow the step, and say why not.
           d=$(mktemp -d); echo '<svg/>' > "$d/cnti-badge.svg"; echo '{"label":"CNTi essential","message":"passed"}' > "$d/cnti-badge.json"
-          RUN_EXIT_CODE=0 BADGE_SOURCE_DIR="$d" BADGE_BRANCH=badges GITHUB_REF_NAME=main ON_DEFAULT_BRANCH=false DEFAULT_BRANCH=trunk bash scripts/publish_badge.sh | tee log.txt
+          RUN_EXIT_CODE=0 BADGE_SOURCE_DIR="$d" BADGE_BRANCH=badges PUBLISH=false PUBLISH_REASON='main is not the default branch (trunk)' bash scripts/publish_badge.sh | tee log.txt
           grep -q 'Badge not published: main is not the default branch (trunk)' log.txt
+          RUN_EXIT_CODE=1 BADGE_SOURCE_DIR="$d" BADGE_BRANCH=badges PUBLISH=false PUBLISH_REASON='the run did not meet its objective (exit code 1), and publish_only_on_success is true' bash scripts/publish_badge.sh | tee log.txt
+          grep -q 'Badge not published: the run did not meet its objective' log.txt
+          RUN_EXIT_CODE=1 EVIDENCE_DIR="$d" EVIDENCE_REPOSITORY=org/evidence PUBLISH=false PUBLISH_REASON='v1.2.3 is a tag, and publish_tags is not true' bash scripts/publish_evidence.sh | tee log.txt
+          grep -q 'Evidence not published: v1.2.3 is a tag, and publish_tags is not true' log.txt
 
   same-artifact-names:
     name: artifact names (${{ matrix.case }}, fails)

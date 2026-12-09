@@ -75,7 +75,7 @@ inputs:
     required: false
     default: ""
   badge_branch:
-    description: "Publish the badge (cnti-badge.svg and cnti-badge.json in shields.io endpoint format, written by cnti-testsuite evidence, v2.3.0 or newer) to this orphan branch of the repository with the job's GITHUB_TOKEN - no secret needed, but the job needs 'permissions: contents: write'. Only runs on the default branch. Empty: off."
+    description: "Publish the badge (cnti-badge.svg and cnti-badge.json in shields.io endpoint format, written by cnti-testsuite evidence, v2.3.0 or newer) to this orphan branch of the repository with the job's GITHUB_TOKEN - no secret needed, but the job needs 'permissions: contents: write'. Only from runs of the default branch (and of tags, with publish_tags). Empty: off."
     required: false
     default: ""
   badge_name:
@@ -83,7 +83,7 @@ inputs:
     required: false
     default: ""
   gist_badge_id:
-    description: "Optional: gist ID to publish a shields.io badge (with the CNTi logo) to, from runs of the default branch (requires gist_badge_secret). For repositories whose workflows may not write to the repository; otherwise badge_branch needs no secret."
+    description: "Optional: gist ID to publish a shields.io badge (with the CNTi logo) to, from runs of the default branch (and of tags, with publish_tags) (requires gist_badge_secret). For repositories whose workflows may not write to the repository; otherwise badge_branch needs no secret."
     required: false
     default: ""
   gist_badge_secret:
@@ -94,8 +94,16 @@ inputs:
     description: "Filename of the badge inside the gist."
     required: false
     default: "cnti_badge.json"
+  publish_tags:
+    description: "Also publish from runs of a tag (a push of refs/tags/...), as from runs of the default branch: the badge (badge_branch, gist_badge_id), the signed evidence (attest, evidence_oci_ref) and the bundle (evidence_repository). Choose the release tags with the workflow's on.push.tags. A pull request never publishes. Default: false."
+    required: false
+    default: "false"
+  publish_only_on_success:
+    description: "Publish only when the suite exits 0 (the run met its objective, e.g. the essential-tests threshold): a run that did not meet it keeps its artifacts but updates no badge, signs nothing and publishes no bundle. Default: false, publishing passing and failing verdicts alike; an errored run never publishes."
+    required: false
+    default: "false"
   evidence_repository:
-    description: "Optional: owner/repo of a public repository the evidence bundle is pushed to (the badge, the results file and its JUnit report, the in-toto statement, and evidence_files), from runs of the default branch. Lets a private repository show its badge and the evidence behind it. Needs evidence_token."
+    description: "Optional: owner/repo of a public repository the evidence bundle is pushed to (the badge, the results file and its JUnit report, the in-toto statement, and evidence_files), from runs of the default branch (and of tags, with publish_tags). Lets a private repository show its badge and the evidence behind it. Needs evidence_token."
     required: false
     default: ""
   evidence_token:
@@ -121,7 +129,7 @@ inputs:
       *secret*
       *credential*
   evidence_oci_ref:
-    description: "Optional: the chart (or image) in a registry to attach the evidence to, e.g. ghcr.io/<owner>/charts/<chart>:<version> or a reference by digest. From runs of the default branch, the action signs the statement's Test Result predicate with the workflow's identity (cosign keyless) and attaches it to that reference as a cosign attestation, so whoever pulls the chart can pull its evidence from the same registry. Needs 'permissions: id-token: write' and push access to the registry (for ghcr.io: 'packages: write' and the default evidence_oci_token)."
+    description: "Optional: the chart (or image) in a registry to attach the evidence to, e.g. ghcr.io/<owner>/charts/<chart>:<version> or a reference by digest. From runs of the default branch (and of tags, with publish_tags), the action signs the statement's Test Result predicate with the workflow's identity (cosign keyless) and attaches it to that reference as a cosign attestation, so whoever pulls the chart can pull its evidence from the same registry. Needs 'permissions: id-token: write' and push access to the registry (for ghcr.io: 'packages: write' and the default evidence_oci_token)."
     required: false
     default: ""
   evidence_oci_token:
@@ -133,7 +141,7 @@ inputs:
     required: false
     default: ${{ github.actor }}
   attest:
-    description: "Attest the results file with GitHub artifact attestations (the statement's Test Result predicate, signed with the workflow's identity), from runs of the default branch. A reader verifies with `gh attestation verify <results file> --repo <owner>/<repo> --predicate-type https://in-toto.io/attestation/test-result/v0.1`. Needs 'permissions: id-token: write' and 'attestations: write'. The statement records provenance.method github-attestation."
+    description: "Attest the results file with GitHub artifact attestations (the statement's Test Result predicate, signed with the workflow's identity), from runs of the default branch (and of tags, with publish_tags). A reader verifies with `gh attestation verify <results file> --repo <owner>/<repo> --predicate-type https://in-toto.io/attestation/test-result/v0.1`. Needs 'permissions: id-token: write' and 'attestations: write'. The statement records provenance.method github-attestation."
     required: false
     default: "false"
 
@@ -239,6 +247,7 @@ runs:
       env:
         EVENT: ${{ github.event_name }}
         PAYLOAD_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        PUBLISH_TAGS: ${{ inputs.publish_tags }}
         GH_TOKEN: ${{ github.token }}
       run: bash "${{ github.action_path }}/scripts/default_branch.sh"
 
@@ -578,16 +587,31 @@ runs:
     # Like the badge and the published bundle, only a run that reached a
     # verdict (exit code 0 or 1) is signed: an errored or aborted run is not
     # attested, in GitHub's store or in the registry.
-    - name: Evidence not signed
-      if: always() && (inputs.attest == 'true' || inputs.evidence_oci_ref != '') && steps.evidence.outputs.dir != '' && steps.branch.outputs.on_default == 'true' && steps.run.outputs.exit_code != '0' && steps.run.outputs.exit_code != '1'
+    # Once, for every step that publishes or signs: this run's ref may publish
+    # (the default branch, or a tag with publish_tags) and its verdict may be
+    # published (exit code 0, or 1 unless publish_only_on_success).
+    - name: Decide publication
+      id: publish
+      if: always()
       shell: bash
       env:
-        RC: ${{ steps.run.outputs.exit_code }}
+        PUBLISH_REF: ${{ steps.branch.outputs.publish_ref }}
+        DEFAULT_BRANCH: ${{ steps.branch.outputs.default_branch }}
+        RUN_EXIT_CODE: ${{ steps.run.outputs.exit_code }}
+        PUBLISH_TAGS: ${{ inputs.publish_tags }}
+        PUBLISH_ONLY_ON_SUCCESS: ${{ inputs.publish_only_on_success }}
+      run: bash "${{ github.action_path }}/scripts/publish_decision.sh"
+
+    - name: Evidence not signed
+      if: always() && (inputs.attest == 'true' || inputs.evidence_oci_ref != '') && steps.evidence.outputs.dir != '' && steps.branch.outputs.publish_ref == 'true' && steps.publish.outputs.publish != 'true'
+      shell: bash
+      env:
+        REASON: ${{ steps.publish.outputs.reason }}
       run: |
-        echo "::notice::Evidence not signed (attest, evidence_oci_ref): the run did not complete with a verdict (exit code '${RC:-none}')"
+        echo "::notice::Evidence not signed (attest, evidence_oci_ref): ${REASON}"
 
     - name: Plan registry attestation
-      if: always() && inputs.evidence_oci_ref != '' && steps.evidence.outputs.dir != '' && steps.branch.outputs.on_default == 'true' && (steps.run.outputs.exit_code == '0' || steps.run.outputs.exit_code == '1') && steps.complete.outputs.completed == 'true'
+      if: always() && inputs.evidence_oci_ref != '' && steps.evidence.outputs.dir != '' && steps.publish.outputs.publish == 'true' && steps.complete.outputs.completed == 'true'
       shell: bash
       env:
         DIR: ${{ steps.evidence.outputs.dir }}
@@ -612,7 +636,7 @@ runs:
     # resets the block to method none and never fails the run.
     - name: Prepare attestation
       id: attest_input
-      if: always() && inputs.attest == 'true' && steps.evidence.outputs.dir != '' && steps.branch.outputs.on_default == 'true' && (steps.run.outputs.exit_code == '0' || steps.run.outputs.exit_code == '1') && steps.complete.outputs.completed == 'true'
+      if: always() && inputs.attest == 'true' && steps.evidence.outputs.dir != '' && steps.publish.outputs.publish == 'true' && steps.complete.outputs.completed == 'true'
       shell: bash
       env:
         DIR: ${{ steps.evidence.outputs.dir }}
@@ -661,12 +685,12 @@ runs:
     # the way the suite's sbom_available test reads SBOM attestations. Only from the
     # default branch; a failure leaves the bundle as it is, never fails the run.
     - name: Install cosign
-      if: always() && inputs.evidence_oci_ref != '' && steps.evidence.outputs.dir != '' && steps.branch.outputs.on_default == 'true' && (steps.run.outputs.exit_code == '0' || steps.run.outputs.exit_code == '1') && steps.complete.outputs.completed == 'true'
+      if: always() && inputs.evidence_oci_ref != '' && steps.evidence.outputs.dir != '' && steps.publish.outputs.publish == 'true' && steps.complete.outputs.completed == 'true'
       uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
 
     - name: Attach evidence to the chart
       id: oci
-      if: always() && inputs.evidence_oci_ref != '' && steps.evidence.outputs.dir != '' && steps.branch.outputs.on_default == 'true' && (steps.run.outputs.exit_code == '0' || steps.run.outputs.exit_code == '1') && steps.complete.outputs.completed == 'true'
+      if: always() && inputs.evidence_oci_ref != '' && steps.evidence.outputs.dir != '' && steps.publish.outputs.publish == 'true' && steps.complete.outputs.completed == 'true'
       shell: bash
       env:
         DIR: ${{ steps.evidence.outputs.dir }}
@@ -771,17 +795,17 @@ runs:
         BADGE_BRANCH: ${{ inputs.badge_branch }}
         BADGE_NAME: ${{ inputs.badge_name }}
         BADGE_SOURCE_DIR: ${{ steps.evidence.outputs.dir }}
-        DEFAULT_BRANCH: ${{ steps.branch.outputs.default_branch }}
-        ON_DEFAULT_BRANCH: ${{ steps.branch.outputs.on_default }}
+        PUBLISH: ${{ steps.publish.outputs.publish }}
+        PUBLISH_REASON: ${{ steps.publish.outputs.reason }}
         RUN_EXIT_CODE: ${{ steps.run.outputs.exit_code }}
         GH_TOKEN: ${{ github.token }}
       run: bash "${{ github.action_path }}/scripts/publish_badge.sh"
 
-    # Like the branch badge: only a completed run on the default branch updates it,
-    # so a pull request never overwrites the badge.
+    # Like the branch badge: only a run the publish step allows updates it, so a
+    # pull request never overwrites the badge.
     - name: Read gist badge logo
       id: gist_logo
-      if: always() && inputs.gist_badge_id != '' && steps.evidence.outputs.dir != '' && (steps.run.outputs.exit_code == '0' || steps.run.outputs.exit_code == '1') && steps.branch.outputs.on_default == 'true'
+      if: always() && inputs.gist_badge_id != '' && steps.evidence.outputs.dir != '' && steps.publish.outputs.publish == 'true'
       shell: bash
       run: echo "svg=$(tr -d '\n' < "${{ github.action_path }}/assets/cnti-symbol-color.svg")" >> "$GITHUB_OUTPUT"
 
@@ -806,8 +830,8 @@ runs:
       shell: bash
       env:
         EVIDENCE_DIR: ${{ steps.evidence.outputs.dir }}
-        DEFAULT_BRANCH: ${{ steps.branch.outputs.default_branch }}
-        ON_DEFAULT_BRANCH: ${{ steps.branch.outputs.on_default }}
+        PUBLISH: ${{ steps.publish.outputs.publish }}
+        PUBLISH_REASON: ${{ steps.publish.outputs.reason }}
         EVIDENCE_REPOSITORY: ${{ inputs.evidence_repository }}
         EVIDENCE_TOKEN: ${{ inputs.evidence_token }}
         EVIDENCE_BRANCH: ${{ inputs.evidence_branch }}
