@@ -6,9 +6,11 @@
 # scheduled run is on the default branch (GitHub runs schedules only there);
 # otherwise the REST API names it, with curl (and sed: this runs before the
 # job could have jq).
-# Writes default_branch and on_default (true or false) to GITHUB_OUTPUT.
+# Writes default_branch and on_default (true or false) to GITHUB_OUTPUT, and
+# publish_ref: whether this run's ref may publish at all, the default branch
+# or, with publish_tags, a tag (publish_decision.sh then adds the verdict).
 #
-# Environment: EVENT, PAYLOAD_DEFAULT_BRANCH, GH_TOKEN, GITHUB_REF, GITHUB_REF_NAME,
+# Environment: EVENT, PAYLOAD_DEFAULT_BRANCH, PUBLISH_TAGS, GH_TOKEN, GITHUB_REF, GITHUB_REF_NAME,
 # GITHUB_REPOSITORY, GITHUB_API_URL, GITHUB_OUTPUT.
 set -uo pipefail
 
@@ -38,10 +40,24 @@ case "${EVENT:-}" in
   pull_request|pull_request_target) ;;
   *) [[ -n "$default" && "${GITHUB_REF:-}" == "refs/heads/$default" ]] && on_default=true ;;
 esac
+# A tag run publishes too with publish_tags; never a pull request.
+on_tag=false
+case "${EVENT:-}" in
+  pull_request|pull_request_target) ;;
+  *) [[ "${GITHUB_REF:-}" == refs/tags/* ]] && on_tag=true ;;
+esac
+publish_ref=$on_default
+[[ "$on_tag" == true && "${PUBLISH_TAGS:-false}" == true ]] && publish_ref=true
+
 echo "default_branch=$default" >> "$GITHUB_OUTPUT"
 echo "on_default=$on_default" >> "$GITHUB_OUTPUT"
-if [[ -z "$default" ]]; then
+echo "publish_ref=$publish_ref" >> "$GITHUB_OUTPUT"
+if [[ -z "$default" && "$publish_ref" != true ]]; then
   echo "::warning::The default branch is unknown (the event names none and the API did not answer): no badge, evidence or signature from this run"
+elif [[ -z "$default" ]]; then
+  echo "Default branch unknown; this run: tag ${ref:-?}, publishes with publish_tags"
 else
-  echo "Default branch: $default (from $how); this run: ${ref:-?}, on the default branch: $on_default"
+  tag_note=""
+  [[ "$on_tag" == true ]] && tag_note=", a tag (publish_tags: ${PUBLISH_TAGS:-false})"
+  echo "Default branch: $default (from $how); this run: ${ref:-?}, on the default branch: $on_default${tag_note}; may publish: $publish_ref"
 fi

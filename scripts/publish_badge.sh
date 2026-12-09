@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Publishes the badge `cnti-testsuite evidence` wrote (cnti-badge.svg, and
 # cnti-badge.json in shields.io endpoint format) to an orphan branch of the
-# repository using the job's GITHUB_TOKEN. Only runs on the default branch so a
-# pull request never overwrites the badge. Never fails the job.
+# repository using the job's GITHUB_TOKEN. Only from runs the publish step
+# allows (the default branch, or a tag with publish_tags, with a published
+# verdict), so a pull request never overwrites the badge. Never fails the job.
 # BADGE_DRY_RUN=1 copies the two files to the current directory instead of pushing.
 # BADGE_NAME puts the badge in <BADGE_NAME>/ on the branch and keeps the rest of
 # it, so several CNFs of one repository can share the branch.
@@ -32,9 +33,10 @@ if [[ "${BADGE_DRY_RUN:-}" == "1" ]]; then
   exit 0
 fi
 
-# The action's branch step decides (scripts/default_branch.sh).
-if [[ "${ON_DEFAULT_BRANCH:-}" != "true" ]]; then
-  echo "Badge not published: ${GITHUB_REF_NAME:-?} is not the default branch (${DEFAULT_BRANCH:-unknown})"
+# The action's publish step decides (scripts/publish_decision.sh): the ref
+# (the default branch, or a tag with publish_tags) and the verdict.
+if [[ "${PUBLISH:-}" != "true" ]]; then
+  echo "Badge not published: ${PUBLISH_REASON:-this run does not publish}"
   exit 0
 fi
 
