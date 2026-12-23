@@ -212,6 +212,68 @@ jobs:
           RUN_EXIT_CODE=0 BADGE_SOURCE_DIR="$d" BADGE_BRANCH=badges GITHUB_REF_NAME=main ON_DEFAULT_BRANCH=false DEFAULT_BRANCH=trunk bash scripts/publish_badge.sh | tee log.txt
           grep -q 'Badge not published: main is not the default branch (trunk)' log.txt
 
+  # Badges pushed to a local server: several badges on one branch, and a
+  # branch the server refuses to update, as GitHub's branch protection does.
+  badge-push:
+    name: badge push
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check how badges are pushed
+        run: |
+          set -euo pipefail
+          git config --global user.name test; git config --global user.email test@example.invalid
+          d=$(mktemp -d); echo '<svg/>' > "$d/cnti-badge.svg"; echo '{"label":"CNTi essential","message":"18/19"}' > "$d/cnti-badge.json"
+          srv=$(mktemp -d); git init -q --bare "$srv/org/cnf.git"
+          pub() { env RUN_EXIT_CODE=0 BADGE_SOURCE_DIR="$d" BADGE_BRANCH=badges ON_DEFAULT_BRANCH=true \
+                    GITHUB_SERVER_URL="file://$srv" GITHUB_REPOSITORY=org/cnf GH_TOKEN=secret-token "$@" \
+                    bash scripts/publish_badge.sh | tee log.txt; }
+          files() { git --git-dir "$srv/org/cnf.git" ls-tree -r --name-only badges | paste -sd ' ' -; }
+          both="nf-a/cnti-badge.json nf-a/cnti-badge.svg nf-b/cnti-badge.json nf-b/cnti-badge.svg"
+          # Two named badges on an open branch: both kept, in one commit.
+          pub BADGE_NAME=nf-a; grep -q 'Badge published to branch badges as nf-a' log.txt
+          pub BADGE_NAME=nf-b; grep -q 'Badge published to branch badges as nf-b' log.txt
+          test "$(files)" = "$both"
+          test "$(git --git-dir "$srv/org/cnf.git" rev-list --count badges)" = 1
+          # A race: another job moves the branch while this one publishes. The
+          # hook moves it once (to a commit with nf-x) and refuses that push; the
+          # retry starts from the new tip and keeps nf-x next to nf-e.
+          other=$(mktemp -d); git clone -q --branch badges "$srv/org/cnf.git" "$other"
+          mkdir "$other/nf-x" && cp "$d"/cnti-badge.* "$other/nf-x/"
+          git -C "$other" add -A && git -C "$other" commit -q -m "nf-x" && git -C "$other" push -q origin HEAD:refs/heads/other
+          touch "$srv/move-once"
+          printf '%s\n' '#!/bin/sh' "if [ -e '$srv/move-once' ]; then rm '$srv/move-once'" \
+            '  env -u GIT_QUARANTINE_PATH -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES git update-ref refs/heads/badges refs/heads/other' \
+            '  echo "error: moved by another job" >&2; exit 1' 'fi' > "$srv/org/cnf.git/hooks/pre-receive"
+          chmod +x "$srv/org/cnf.git/hooks/pre-receive"
+          # A new badge, so the commit differs from the tip (an identical one pushes nothing).
+          pub BADGE_NAME=nf-e
+          grep -q 'moved while publishing (attempt 1)' log.txt
+          grep -q 'Badge published to branch badges as nf-e' log.txt
+          both="$both nf-e/cnti-badge.json nf-e/cnti-badge.svg nf-x/cnti-badge.json nf-x/cnti-badge.svg"
+          test "$(files)" = "$both"
+          # The server refuses every update, with the messages of GitHub's branch protection.
+          printf '%s\n' '#!/bin/sh' \
+            'echo "error: GH006: Protected branch update failed for refs/heads/badges." >&2' \
+            'echo "- Required status check \"EasyCLA\" is expected." >&2' 'exit 1' > "$srv/org/cnf.git/hooks/pre-receive"
+          chmod +x "$srv/org/cnf.git/hooks/pre-receive"
+          # A named badge: no retries at the same tip, the server's reason and what to do.
+          pub BADGE_NAME=nf-c
+          if grep -q 'moved while publishing' log.txt; then echo "::error::retried a refused push"; exit 1; fi
+          grep -q "::warning::Could not push the badge to 'badges/nf-c': .*GH006: Protected branch update failed.*Required status check \"EasyCLA\" is expected.* - the branch 'badges' is protected" log.txt
+          if grep -q 'contents: write' log.txt; then echo "::error::blamed the permissions"; exit 1; fi
+          test "$(files)" = "$both"
+          # The single badge: the same.
+          pub
+          grep -q "::warning::Could not push the badge branch 'badges': .*GH006: Protected branch update failed.* - the branch 'badges' is protected" log.txt
+          test "$(files)" = "$both"
+          # A refusal without a protection message keeps the generic hint.
+          printf '%s\n' '#!/bin/sh' 'echo "error: something else" >&2' 'exit 1' > "$srv/org/cnf.git/hooks/pre-receive"
+          pub BADGE_NAME=nf-c
+          grep -q "::warning::Could not push the badge to 'badges/nf-c': .*something else.* - see git's message" log.txt
+
   same-artifact-names:
     name: artifact names (${{ matrix.case }}, fails)
     runs-on: ubuntu-latest

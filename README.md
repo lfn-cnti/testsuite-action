@@ -142,6 +142,11 @@ permissions:
 The badge shows the CNTi logo, the test set and the result, e.g. `CNTi essential 16/19` (tests passed / maximum for the task that ran; the `cert` task's set is named `essential`, any other task by its name), green when the run met its objective. It is written by the suite itself (`cnti-testsuite evidence`, v2.3.0 or newer), so every CI system gets the same badge. Pull requests never
 touch the badge; only runs on the default branch publish it.
 
+Keep the badge branch out of branch protection rules and rulesets: a workflow cannot pass a
+required status check or force-push to a protected branch, so the first run creates the branch
+and every later one is refused. A refused push only warns, with GitHub's reason, and the job
+keeps its result.
+
 ### Several CNFs in one repository
 
 Without `badge_name` the branch holds one badge, and every run replaces the branch. When one

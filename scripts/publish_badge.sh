@@ -44,6 +44,26 @@ remote="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}.git"
 remote="${remote/https:\/\//https://x-access-token:${GH_TOKEN}@}"
 raw="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}/raw/${BADGE_BRANCH}"
 
+# Why a push failed, from git's output: the server's messages (a protected
+# branch says "Protected branch update failed" and the rule that refused it)
+# and the rejected ref, on one line, without the token.
+push_error() {
+  local out=${1//${GH_TOKEN:-x-no-token-x}/***} reason
+  reason=$(sed -n -e 's/^remote: *//p' -e 's/^ *! \[\(remote \)\{0,1\}rejected\]/rejected:/p' <<<"$out" | sed '/^[[:space:]]*$/d' | paste -sd ' ' -)
+  [[ -n "$reason" ]] || reason=$(sed '/^[[:space:]]*$/d' <<<"$out" | tail -n 1)
+  printf '%s' "${reason:-no message from git}"
+}
+# What to suggest for that failure.
+push_hint() {
+  case "$1" in
+    *"Protected branch"*|*"protected branch"*|*"rule violations"*)
+      echo "the branch '${BADGE_BRANCH}' is protected; exclude it from the branch protection rule or ruleset, as workflows cannot pass its required checks or force-push to it" ;;
+    *403*|*"Permission to"*|*"denied to"*|*"Write access"*)
+      echo "does the job have 'permissions: contents: write'?" ;;
+    *) echo "see git's message" ;;
+  esac
+}
+
 if [[ -z "${BADGE_NAME:-}" ]]; then
   cd "$work"
   git init -q -b "$BADGE_BRANCH"
@@ -52,11 +72,12 @@ if [[ -z "${BADGE_NAME:-}" ]]; then
   git add cnti-badge.svg cnti-badge.json
   git commit -q -m "CNTi badge: ${label}"
   # The branch holds nothing but the current badge: one commit, replaced on every publish.
-  if git push -q --force "$remote" "HEAD:refs/heads/${BADGE_BRANCH}"; then
+  if out=$(git push -q --force "$remote" "HEAD:refs/heads/${BADGE_BRANCH}" 2>&1); then
     echo "Badge published to branch ${BADGE_BRANCH}: ${label}"
     echo "Embed: ![${label}](${raw}/cnti-badge.svg)"
   else
-    echo "::warning::Could not push the badge branch '${BADGE_BRANCH}' - does the job have 'permissions: contents: write'?"
+    reason=$(push_error "$out")
+    echo "::warning::Could not push the badge branch '${BADGE_BRANCH}': ${reason} - $(push_hint "$reason")"
   fi
   exit 0
 fi
@@ -84,8 +105,16 @@ for attempt in 1 2 3 4 5; do
   git add -A
   git commit -q -m "CNTi badge ${BADGE_NAME}: ${label}"
   # An empty expectation means the branch must not exist yet.
-  if git push -q --force-with-lease="refs/heads/${BADGE_BRANCH}:${tip}" "$remote" "HEAD:refs/heads/${BADGE_BRANCH}" 2>/dev/null; then
+  if out=$(git push -q --force-with-lease="refs/heads/${BADGE_BRANCH}:${tip}" "$remote" "HEAD:refs/heads/${BADGE_BRANCH}" 2>&1); then
     published=1
+    break
+  fi
+  reason=$(push_error "$out")
+  # Only a branch that moved since the fetch is a race worth retrying; a push
+  # refused at the same tip (a protected branch, no write access) fails again.
+  # ls-remote tells an absent branch (no line) from a failed lookup (an error),
+  # which retries as before.
+  if heads=$(git ls-remote "$remote" "refs/heads/${BADGE_BRANCH}" 2>/dev/null) && [[ "${heads%%[[:space:]]*}" == "$tip" ]]; then
     break
   fi
   echo "Badge branch ${BADGE_BRANCH} moved while publishing (attempt ${attempt}); retrying from its new tip"
@@ -95,5 +124,5 @@ if [[ -n "$published" ]]; then
   echo "Badge published to branch ${BADGE_BRANCH} as ${BADGE_NAME}: ${label}"
   echo "Embed: ![${label}](${raw}/${BADGE_NAME}/cnti-badge.svg)"
 else
-  echo "::warning::Could not push the badge to '${BADGE_BRANCH}/${BADGE_NAME}' - does the job have 'permissions: contents: write'?"
+  echo "::warning::Could not push the badge to '${BADGE_BRANCH}/${BADGE_NAME}': ${reason:-no attempt} - $(push_hint "${reason:-}")"
 fi
